@@ -22,6 +22,16 @@
   已核对动作原样写入 `confirm_log`，重排不会删除或改写。
 - 分谱按“手”只列出音符片段（钟号 + 敲响拍→止音拍），长休止只显示
   “⋯休 N 拍⋯”，不逐拍展开。
+- 排练页可不等待回复连续操作：敲钟、止音、进拍先在本地排队并即时预显
+  下一拍，未入账的动作在此页标明；网络恢复后整队积压按点击顺序
+  **一次请求**补交（`POST /api/scores/<id>/batch`）。服务逐笔按**原拍号**
+  入账，止音仍按该动作所在拍区分提前/到期，到期动作核对齐了才允许进拍。
+- 补交批次与单笔动作都按动作编号幂等：已入账但丢了回包的动作，重送
+  （包括服务重启后的重送）只认回原结果，不会重复写记录或多走一拍。
+  未入账的动作若与正式拍号或分谱版本对不上、或排练已暂停，则从该笔起
+  停止入账，之前已入账的原样保留；网页随即回到正式进度并列出未入账项。
+- 原有单笔接口（`strike` / `stop` / `advance`）照常可用；暂停拍上的提前止音
+  与走拍走单笔接口。
 
 ## 数据限额
 
@@ -64,6 +74,11 @@ HANDBELL_DB=./handbell.sqlite3 flask --app wsgi:app run
   - `POST /api/notes/<id>/strike`（body 带 `version`，旧版本 409 拒收）、
     `POST /api/notes/<id>/stop`（早于计划止音拍记为提前止音）
   - `POST /api/scores/<id>/advance` 结束本拍；有到期未核对的敲/止动作时 409
+  - `POST /api/scores/<id>/batch` 一次性补交积压动作。body：
+    `{"batch_id": "...", "actions": [{"action_id": "...", "type":
+    "strike|stop|advance", "beat": N, "note_id": N?, "version": N?}, ...]}`。
+    同一 `batch_id` 重送返回原结果（`replayed: true`）；逐笔按 `action_id`
+    去重；遇拍号/版本不符或暂停即 `stopped`，`unprocessed` 列出未入账项。
   - `POST /api/scores/<id>/members/<mid>/exit` 退场并立即重排
   - `POST /api/scores/<id>/rebuild` 暂停态下重新求解
 
@@ -71,12 +86,15 @@ HANDBELL_DB=./handbell.sqlite3 flask --app wsgi:app run
 
 ```bash
 python -I tests/test_solver.py   # 求解器约束单测（16 项）
-python -I tests/test_app.py      # HTTP 端到端流程（58 项断言）
+python -I tests/test_app.py      # HTTP 端到端流程（101 项断言）
 ```
 
 端到端覆盖：限值校验、无解首发、按拍核对与进拍拦截、**长音未止时退场**、
 无解暂停 + 暂停拍提前止音、调整人手后重排成功、**旧谱敲钟确认拒收且历史
-动作保留**，直到全曲完成。
+动作保留**，直到全曲完成。另覆盖离线补交：单请求入账多拍动作、同一批次
+重送（含模拟服务重启）不重复写不多走拍、换批次重打包按动作编号去重、
+拍号/分谱版本不符或暂停时自该笔起停止且已入账记录保留、提前/到期止音
+按原拍号判定、进拍前到期动作核对齐，以及原单笔接口照常可用。
 
 ## 目录结构
 

@@ -6,7 +6,47 @@
 {% block scripts %}
 <script>
 const SID = {{ score_id }};
+const QUEUE_KEY = `hb_queue_${SID}`;
+const REJECT_KEY = `hb_rejected_${SID}`;
+const BATCH_KEY = `hb_batch_${SID}`;
+
 let VIEW = null;
+let QUEUE = loadStore(QUEUE_KEY) || [];      // actions clicked here, not booked
+let REJECTED = loadStore(REJECT_KEY) || [];  // actions the server refused
+let PENDING = loadStore(BATCH_KEY) || null;  // {batch_id, count} being retried
+let FLUSHING = false;
+let LAST_ERROR = null;
+
+function loadStore(key) {
+  try { return JSON.parse(localStorage.getItem(key)); }
+  catch (e) { return null; }
+}
+function saveStore(key, value) {
+  try { localStorage.setItem(key, JSON.stringify(value)); } catch (e) {}
+}
+function saveQueue() { saveStore(QUEUE_KEY, QUEUE); }
+function saveRejected() { saveStore(REJECT_KEY, REJECTED); }
+function savePending() { saveStore(BATCH_KEY, PENDING); }
+
+function currentBatch() {
+  // Reuse the same batch id only when re-sending the very same backlog (e.g.
+  // after a page reload). If the backlog grew since the failed attempt, use a
+  // fresh id so the server applies the new tail too; the per-action ids still
+  // prevent any duplicate write or extra beat if the earlier attempt landed.
+  const sig = QUEUE.length + ":" +
+    (QUEUE.length ? QUEUE[QUEUE.length - 1].action_id : "-");
+  if (!PENDING || PENDING.sig !== sig || PENDING.count !== QUEUE.length) {
+    PENDING = {batch_id: uid(), count: QUEUE.length, sig};
+    savePending();
+  }
+  return PENDING;
+}
+
+function uid() {
+  if (window.crypto && crypto.randomUUID) return crypto.randomUUID();
+  return "a-" + Date.now().toString(36) + "-" +
+    Math.random().toString(36).slice(2, 10);
+}
 
 async function refresh() {
   VIEW = await api(`/api/scores/${SID}`);
@@ -18,8 +58,51 @@ function esc(s) {
     ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 }
 
+/* --------------------- optimistic projection of the queue ---------------- */
+/* The official view is what the server has booked. Actions still in the queue
+ * are applied on top *for display only*, so the leader sees the next beat as
+ * soon as they end the current one, with unbooked actions clearly marked. */
+function project(v) {
+  const notes = v.notes.map(n => ({...n}));
+  const byId = new Map(notes.map(n => [n.id, n]));
+  let beat = v.beat;
+  const open = new Map();   // note_id -> latest queued action on that note
+
+  for (const a of QUEUE) {
+    if (a.type === "strike") {
+      const n = byId.get(a.note_id);
+      if (n) {
+        n.state = "struck"; n.struck_beat = a.beat; n.stopped_beat = null;
+        open.set(a.note_id, a);
+      }
+    } else if (a.type === "stop") {
+      const n = byId.get(a.note_id);
+      if (n) {
+        n.state = a.beat < n.stop_beat ? "early_stopped" : "stopped";
+        n.stopped_beat = a.beat;
+        open.set(a.note_id, a);
+      }
+    } else if (a.type === "advance") {
+      beat += 1;
+    }
+  }
+
+  const dueStrikes = notes.filter(n =>
+    n.state === "pending" && n.strike_beat <= beat);
+  const dueStops = notes.filter(n =>
+    n.state === "struck" && n.stop_beat <= beat);
+  const ringing = notes.filter(n =>
+    n.state === "struck" && n.stop_beat > beat);
+  const upcoming = notes.filter(n =>
+    n.state === "pending" && n.strike_beat > beat)
+    .sort((a, b) => a.strike_beat - b.strike_beat || a.ord - b.ord);
+  return {notes, byId, beat, dueStrikes, dueStops, ringing, upcoming, open};
+}
+
 function render() {
+  if (!VIEW) return;
   const v = VIEW, sc = v.score;
+  const P = project(v);
   const el = document.getElementById("app");
   el.innerHTML = `
     <div class="card">
@@ -30,12 +113,13 @@ function render() {
             <span class="badge ${sc.status}">${STATUS_CN[sc.status]}</span>
             <span class="pill">分谱版本 v${v.version}</span>
             <span class="pill">音符 ${v.notes.length}/32 · 队员 ${v.members.length}/6</span>
+            ${QUEUE.length ? `<span class="badge changed">${QUEUE.length} 笔未入账</span>` : ""}
           </div>
         </div>
         <div class="row">
           <div style="text-align:center;">
             <div class="muted">当前拍</div>
-            <div class="beatbox">${v.beat}</div>
+            <div class="beatbox">${P.beat}</div>
           </div>
           <button class="secondary" onclick="refresh()">刷新</button>
         </div>
@@ -48,11 +132,75 @@ function render() {
         </div>` : ""}
       ${sc.status === "complete" ? `
         <div class="banner ok" style="margin-top:12px;">✅ 全部音符均已敲响并止音，排练完成。</div>` : ""}
+      ${queueBanner()}
+      ${rejectedBanner()}
     </div>
 
-    ${sc.status === "draft" ? draftHtml(v) : rehearsalHtml(v)}
+    ${sc.status === "draft" ? draftHtml(v) : rehearsalHtml(v, P)}
   `;
 }
+
+/* ------------------------- queue / offline banners ----------------------- */
+function actionText(a) {
+  if (!VIEW) return "";
+  if (a.type === "advance") return `结束第 ${a.beat} 拍`;
+  const n = VIEW.notes.find(x => x.id === a.note_id);
+  const label = n ? `音符#${n.ord} 钟${n.bell}` : `音符#${a.note_id}`;
+  return `${a.type === "strike" ? "敲钟" : "止音"} ${label}（第 ${a.beat} 拍）`;
+}
+
+function queueBanner() {
+  if (!QUEUE.length && !FLUSHING) return "";
+  const offline = navigator.onLine === false;
+  const kind = LAST_ERROR || offline ? "warn" : "ok";
+  const lim = PENDING ? PENDING.count : QUEUE.length;
+  return `
+    <div class="banner ${kind}" style="margin-top:12px;">
+      ${offline ? "📴 网络已断开：" : LAST_ERROR ? "⚠️ " + esc(LAST_ERROR) : "⏳ 正在入账："}
+      本页积压 ${QUEUE.length} 笔动作尚未入账，恢复连接后将按点击顺序
+      <strong>一次性</strong>补交（服务按每笔原拍号入账）。
+      <div style="margin-top:6px;">
+        ${QUEUE.map((a, i) => `
+          <div class="logline">
+            ${i + 1}. ${esc(actionText(a))}
+            ${FLUSHING && i < lim
+              ? '<span class="pill struck">发送中</span>'
+              : '<span class="pill pending">未入账</span>'}
+          </div>`).join("")}
+      </div>
+      <div style="margin-top:8px;">
+        <button class="secondary" onclick="flush()">立即补交</button>
+      </div>
+    </div>`;
+}
+
+function rejectedBanner() {
+  if (!REJECTED.length) return "";
+  return `
+    <div class="banner err" style="margin-top:12px;">
+      🚫 以下 ${REJECTED.length} 笔动作<strong>未入账</strong>（未写入任何记录）：
+      从与正式拍号/分谱不符或排练暂停的那一笔起停止入账。
+      <div style="margin-top:6px;">
+        ${REJECTED.map(r => `
+          <div class="logline">
+            ${esc(actionText(r.action))} · 原因：${esc(r.error)}
+          </div>`).join("")}
+      </div>
+      <div style="margin-top:8px;">
+        <button class="secondary" onclick="clearRejected()">清除列表</button>
+      </div>
+    </div>`;
+}
+
+function clearRejected() {
+  REJECTED = [];
+  saveRejected();
+  render();
+}
+
+window.addEventListener("online", () => { LAST_ERROR = null; flush(); });
+window.addEventListener("offline", () => { render(); });
+setInterval(() => { if (QUEUE.length) flush(); }, 5000);
 
 /* ----------------------------- draft mode -------------------------------- */
 function draftHtml(v) {
@@ -148,22 +296,24 @@ async function issue() {
 }
 
 /* --------------------------- rehearsal mode ------------------------------ */
-function rehearsalHtml(v) {
+function rehearsalHtml(v, P) {
   return `
   <div class="grid2">
     <div>
       <div class="card">
-        <h2>第 ${v.beat} 拍待核对动作</h2>
+        <h2>第 ${P.beat} 拍待核对动作
+          ${P.beat !== v.beat ? '<span class="badge changed">已预显（未入账）</span>' : ""}
+        </h2>
         ${v.score.status === "paused" ?
           `<p class="muted">暂停中：不敲新音；下列响钟可登记提前止音。</p>` : ""}
-        <h3>敲钟（${v.due_strikes.length}）</h3>
-        ${v.due_strikes.map(n => actionCard(n, "strike")).join("") ||
+        <h3>敲钟（${P.dueStrikes.length}）</h3>
+        ${P.dueStrikes.map(n => actionCard(n, "strike", P)).join("") ||
           '<p class="muted">本拍无待敲音符。</p>'}
-        <h3 style="margin-top:12px;">止音（${v.due_stops.length}）</h3>
-        ${v.due_stops.map(n => actionCard(n, "stop")).join("") ||
+        <h3 style="margin-top:12px;">止音（${P.dueStops.length}）</h3>
+        ${P.dueStops.map(n => actionCard(n, "stop", P)).join("") ||
           '<p class="muted">本拍无到期止音。</p>'}
-        <h3 style="margin-top:12px;">仍在响（可提前止音，${v.ringing.length}）</h3>
-        ${v.ringing.map(n => actionCard(n, "early")).join("") ||
+        <h3 style="margin-top:12px;">仍在响（可提前止音，${P.ringing.length}）</h3>
+        ${P.ringing.map(n => actionCard(n, "early", P)).join("") ||
           '<p class="muted">无响钟。</p>'}
         <div class="row" style="margin-top:14px;">
           <button class="success" onclick="advance()">本拍结束，进入下一拍</button>
@@ -182,22 +332,22 @@ function rehearsalHtml(v) {
                 : ""}
               <div class="muted">可奏：${m.bells.join(", ")}</div>
             </div>
-            ${m.exited ? "" :
+            ${m.exited || QUEUE.length ? "" :
               `<button class="danger" onclick="exitMember(${m.id})">报退场并重排</button>`}
           </div>`).join("")}
         <p class="muted">退场后不接新音符，只负责给已响的钟止音；系统立即重排，
-          无解则自动暂停。</p>
+          无解则自动暂停。有未入账动作时不能退场。</p>
       </div>
     </div>
 
     <div>
       <div class="card">
         <h2>左右手分谱（当前 v${v.version}）</h2>
-        ${partsHtml(v)}
+        ${partsFrom(P, v)}
       </div>
       <div class="card">
         <h2>即将到来（不逐拍展开长休止）</h2>
-        ${v.upcoming.slice(0, 10).map(n => `
+        ${P.upcoming.slice(0, 10).map(n => `
           <div class="action-card">
             <div>音符 #${n.ord} · 钟 ${n.bell} ·
               <strong>第 ${n.strike_beat} 拍敲</strong> / 第 ${n.stop_beat} 拍止</div>
@@ -222,8 +372,15 @@ function rehearsalHtml(v) {
 function noteOrd(v, id) { const n = v.notes.find(x => x.id === id); return n ? n.ord : "?"; }
 function noteBell(v, id) { const n = v.notes.find(x => x.id === id); return n ? n.bell : "?"; }
 
-function actionCard(n, kind) {
+function unbooked(P, id) {
+  return P.open.has(id)
+    ? '<span class="badge changed">未入账</span>' : "";
+}
+
+function actionCard(n, kind, P) {
+  const paused = VIEW.score.status === "paused";
   const stale = n.assignment_version !== VIEW.version;
+  const queued = P.open.has(n.id);
   return `
   <div class="action-card ${kind === "strike" ? "strike" : "stop"}">
     <div>
@@ -231,21 +388,23 @@ function actionCard(n, kind) {
       · ${esc(n.member_name)}${n.exited ? "（已退场）" : ""}
       <span class="badge ${n.hand}">${HAND_CN[n.hand]}</span>
       ${n.changed ? '<span class="badge changed">重排改派</span>' : ""}
+      ${queued ? unbooked(P, n.id) : ""}
       <div class="muted">
         第 ${n.strike_beat} 拍敲 / 第 ${n.stop_beat} 拍止 ·
         状态：${STATE_CN[n.state]}
         ${n.state === "struck" && n.struck_beat ?
           `（实敲第 ${n.struck_beat} 拍${n.stopped_beat ?
             `，止于第 ${n.stopped_beat} 拍` : ""}）` : ""}
-        ${kind === "strike" && n.strike_beat < VIEW.beat ?
+        ${kind === "strike" && n.strike_beat < P.beat ?
           '<span class="badge changed">已过拍</span>' : ""}
       </div>
     </div>
     <div>
       ${kind === "strike"
-        ? `<button ${stale ? "disabled" : ""}
+        ? `<button ${stale || paused ? "disabled" : ""}
              onclick="doStrike(${n.id}, ${n.assignment_version})"
-             title="${stale ? "旧谱确认已拒收，请刷新" : ""}">
+             title="${paused ? "暂停中不能敲新音" :
+               stale ? "旧谱确认已拒收，请刷新" : ""}">
              核对敲钟 ✅</button>`
         : `<button class="secondary" onclick="doStop(${n.id})">
              ${kind === "early" ? "提前止音" : "核对止音 ✅"}</button>`}
@@ -253,25 +412,34 @@ function actionCard(n, kind) {
   </div>`;
 }
 
-function partsHtml(v) {
-  return v.parts.map(p => `
+function partsFrom(P, v) {
+  return v.members.map(m => {
+    const hands = {L: [], R: []};
+    for (const n of P.notes) {
+      if (n.member_id === m.id && hands[n.hand]) hands[n.hand].push(n);
+    }
+    for (const h of ["L", "R"]) {
+      hands[h].sort((a, b) => a.strike_beat - b.strike_beat || a.ord - b.ord);
+    }
+    return `
     <div class="part-member">
       <div class="part-head">
-        <strong>${esc(p.name)}</strong>
-        <span class="muted">可奏钟：${p.bells.join(", ")}</span>
-        ${p.exited ? `<span class="badge exited">已退场 · 只止已响之钟</span>` : ""}
+        <strong>${esc(m.name)}</strong>
+        <span class="muted">可奏钟：${m.bells.join(", ")}</span>
+        ${m.exited ? `<span class="badge exited">已退场 · 只止已响之钟</span>` : ""}
       </div>
       <div class="part-hands">
         ${["L", "R"].map(h => `
           <div class="part-hand">
             <h3>${HAND_CN[h]}</h3>
-            ${handLine(p[h === "L" ? "left" : "right"], v)}
+            ${handLine(hands[h], P)}
           </div>`).join("")}
       </div>
-    </div>`).join("");
+    </div>`;
+  }).join("");
 }
 
-function handLine(notes, v) {
+function handLine(notes, P) {
   if (!notes.length) return '<span class="muted">—</span>';
   let html = "", prevStop = null;
   for (const n of notes) {
@@ -282,6 +450,7 @@ function handLine(notes, v) {
     html += `<span class="note-chip" title="音符#${n.ord}，状态：${STATE_CN[n.state]}">
       钟${n.bell} ${n.strike_beat}→${n.stop_beat}
       ${n.changed ? '<span class="badge changed">改</span>' : ""}
+      ${P.open.has(n.id) ? '<span class="badge changed">未入账</span>' : ""}
       <span class="pill ${n.state}">${STATE_CN[n.state]}</span>
     </span>`;
     prevStop = n.stop_beat;
@@ -289,32 +458,135 @@ function handLine(notes, v) {
   return html;
 }
 
-async function doStrike(id, version) {
+/* ----------------------- queueing actions locally ------------------------ */
+/* Clicking never waits for a reply: the action joins the page backlog and the
+ * page is re-rendered optimistically. A single flush sends the backlog. */
+function enqueue(action) {
+  action.action_id = uid();
+  QUEUE.push(action);
+  saveQueue();
+  render();
+  flush();
+}
+
+function doStrike(id, version) {
+  const P = project(VIEW);
+  if (VIEW.score.status === "paused") {
+    return toast("暂停中不能敲新音", "warn");
+  }
+  if (version !== VIEW.version) {
+    return toast("旧谱敲钟确认已拒收，请刷新", "warn");
+  }
+  enqueue({type: "strike", note_id: id, beat: P.beat, version});
+}
+
+function doStop(id) {
+  // During a pause the base single-action endpoints stay available (early
+  // stops / walking pause beats); only offline backlogs stop at a pause.
+  if (VIEW.score.status === "paused") {
+    return sendPaused(`/api/notes/${id}/stop`, {},
+      r => toast(r.action === "early_stop" ? "已登记提前止音" : "止音已核对"));
+  }
+  const P = project(VIEW);
+  enqueue({type: "stop", note_id: id, beat: P.beat});
+}
+
+function advance() {
+  if (VIEW.score.status === "complete") return;
+  if (VIEW.score.status === "paused") {
+    return sendPaused(`/api/scores/${SID}/advance`, {},
+      r => toast(`进入第 ${r.beat} 拍`));
+  }
+  const P = project(VIEW);
+  if (P.dueStrikes.length || P.dueStops.length) {
+    return toast("本拍到期动作还没核对完，不能进拍", "warn");
+  }
+  enqueue({type: "advance", beat: P.beat, version: VIEW.version});
+}
+
+async function sendPaused(url, body, onOk) {
+  if (QUEUE.length) {
+    return toast("先把积压动作补交或清除，再走暂停拍", "warn");
+  }
   try {
-    await api(`/api/notes/${id}/strike`, {method: "POST",
-      body: JSON.stringify({version})});
+    const r = await api(url, {method: "POST", body: JSON.stringify(body)});
+    if (onOk) onOk(r);
     await refresh();
+  } catch (e) { toast(e.message, e.status === 409 ? "warn" : "err"); }
+}
+
+/* --------------------------- batch submission ---------------------------- */
+async function flush() {
+  if (FLUSHING || !QUEUE.length || !VIEW) return;
+  if (navigator.onLine === false) {
+    LAST_ERROR = null;
+    render();
+    return;
+  }
+  const batch = currentBatch();
+  const actions = QUEUE.slice(0, batch.count);
+  FLUSHING = true;
+  render();
+  try {
+    const r = await api(`/api/scores/${SID}/batch`, {
+      method: "POST",
+      body: JSON.stringify({batch_id: batch.batch_id, actions}),
+    });
+    onBatchDone(r, batch);
+    LAST_ERROR = null;
   } catch (e) {
-    toast(e.message, e.status === 409 ? "warn" : "err");
-    if (e.status === 409) refresh();
+    if (e.status >= 400 && e.status < 500) {
+      // the whole request was rejected: nothing was written
+      rejectRange(batch.count, e.message);
+      PENDING = null;
+    } else {
+      // network drop / server restart: keep the same snapshot, resend it later
+      LAST_ERROR = "补交未完成，将自动重试：" + e.message;
+      render();
+    }
+  } finally {
+    FLUSHING = false;
+    saveQueue();
+    savePending();
+    render();
+    if (QUEUE.length && !PENDING && !LAST_ERROR) flush();
   }
 }
-async function doStop(id) {
-  try {
-    const r = await api(`/api/notes/${id}/stop`, {method: "POST",
-      body: JSON.stringify({})});
-    toast(r.action === "early_stop" ? "已登记提前止音" : "止音已核对");
-    await refresh();
-  } catch (e) { toast(e.message, "err"); }
+
+function onBatchDone(r, batch) {
+  const stopped = r.stopped;
+  if (stopped) {
+    // r.applied is the booked prefix of the submitted snapshot. The stop index
+    // is relative to that snapshot; anything clicked while the request was in
+    // flight sits after it and is unbooked as well.
+    const rest = QUEUE.slice(stopped.index);
+    const reason = stopped.error || "未入账";
+    REJECTED = REJECTED.concat(rest.map(a => ({action: a, error: reason})));
+    QUEUE = QUEUE.slice(0, stopped.index);
+    saveRejected();
+    toast(`补交从第 ${stopped.index + 1} 笔起停止：${reason}`, "warn");
+  } else {
+    QUEUE = QUEUE.slice(batch.count);
+  }
+  PENDING = null;
+  saveQueue();
+  savePending();
+  // return to the official progress and keep listing what was not booked
+  refresh().catch(() => {});
 }
-async function advance() {
-  try {
-    const r = await api(`/api/scores/${SID}/advance`, {method: "POST"});
-    toast(`进入第 ${r.beat} 拍${r.status === "complete" ? "，排练完成 🎉" : ""}`);
-    await refresh();
-  } catch (e) { toast(e.message, "warn"); }
+
+function rejectRange(count, message) {
+  const rest = QUEUE.slice(0, count);
+  REJECTED = REJECTED.concat(rest.map(a => ({action: a, error: message})));
+  QUEUE = QUEUE.slice(count);
+  saveRejected();
 }
+
+/* ----------------------------- exit / rebuild ---------------------------- */
 async function exitMember(id) {
+  if (QUEUE.length) {
+    return toast("还有未入账动作，先补交后再报退场", "warn");
+  }
   if (!confirm("确认该队员在本拍结束后退场？系统将立即重排分谱。")) return;
   try {
     const r = await api(`/api/scores/${SID}/members/${id}/exit`,
@@ -339,7 +611,10 @@ async function retry() {
   } catch (e) { toast(e.message, "err"); }
 }
 
-refresh().catch(e => {
+refresh().then(() => {
+  // a reloaded page keeps its backlog; resend it (server dedupes by action id)
+  if (QUEUE.length) flush();
+}).catch(e => {
   document.getElementById("app").innerHTML =
     `<div class="banner err">加载失败：${esc(e.message)}</div>`;
 });

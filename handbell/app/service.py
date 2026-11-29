@@ -1,6 +1,7 @@
 """Domain orchestration: issuing parts, rehearsal checks, exits, re-issuing."""
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 
 from . import repo
@@ -188,7 +189,8 @@ def _require_score(score_id: int):
     return score
 
 
-def confirm_strike(score_id: int, note_id: int, client_version: int):
+def confirm_strike(score_id: int, note_id: int, client_version: int,
+                   beat_override: int | None = None):
     score = _require_score(score_id)
     note = repo.get_note(note_id)
     if note is None or note["score_id"] != score_id:
@@ -211,7 +213,7 @@ def confirm_strike(score_id: int, note_id: int, client_version: int):
     assignment = repo.get_assignment(note_id)
     if assignment is None:
         raise ConflictError("该音符还没有分谱指派")
-    beat = score["current_beat"]
+    beat = score["current_beat"] if beat_override is None else beat_override
     with transaction():
         repo.set_note_state(note_id, "struck", struck_beat=beat,
                             confirmed_beat=beat)
@@ -220,7 +222,7 @@ def confirm_strike(score_id: int, note_id: int, client_version: int):
     return {"beat": beat, "version": score["current_version"]}
 
 
-def confirm_stop(score_id: int, note_id: int):
+def confirm_stop(score_id: int, note_id: int, beat_override: int | None = None):
     score = _require_score(score_id)
     note = repo.get_note(note_id)
     if note is None or note["score_id"] != score_id:
@@ -228,7 +230,7 @@ def confirm_stop(score_id: int, note_id: int):
     if note["state"] != "struck":
         raise ConflictError("该音符当前不是响钟状态，不能止音")
     assignment = repo.get_assignment(note_id)
-    beat = score["current_beat"]
+    beat = score["current_beat"] if beat_override is None else beat_override
     action = "early_stop" if beat < note["stop_beat"] else "stop"
     # stopping is done by the original hand; struck notes are never reassigned,
     # so even a client on an old version may confirm it.
@@ -244,6 +246,21 @@ def confirm_stop(score_id: int, note_id: int):
             "version": score["current_version"]}
 
 
+def _advance_blocked(score, notes) -> list[str]:
+    """Actions due at or before the current beat that are not yet checked."""
+    if score["status"] != "active":
+        # paused: new strikes are suspended; the leader may walk pause beats
+        return []
+    beat = score["current_beat"]
+    blocked = []
+    for n in notes:
+        if n["state"] == "pending" and n["strike_beat"] <= beat:
+            blocked.append(f"音符 #{n['ord']}（钟{n['bell']}）该敲未敲")
+        if n["state"] == "struck" and n["stop_beat"] <= beat:
+            blocked.append(f"音符 #{n['ord']}（钟{n['bell']}）该止未止")
+    return blocked
+
+
 def advance_beat(score_id: int):
     score = _require_score(score_id)
     if score["status"] == "draft":
@@ -253,17 +270,7 @@ def advance_beat(score_id: int):
 
     beat = score["current_beat"]
     notes = repo.list_notes(score_id)
-    blocked = []
-    if score["status"] == "active":
-        # while playing, every strike/stop due at or before this beat must be
-        # checked before the leader moves on.
-        for n in notes:
-            if n["state"] == "pending" and n["strike_beat"] <= beat:
-                blocked.append(f"音符 #{n['ord']}（钟{n['bell']}）该敲未敲")
-            if n["state"] == "struck" and n["stop_beat"] <= beat:
-                blocked.append(f"音符 #{n['ord']}（钟{n['bell']}）该止未止")
-    # paused: new strikes are suspended; the leader may walk pause beats and
-    # register early stops for ringing bells at will.
+    blocked = _advance_blocked(score, notes)
     if blocked:
         raise ConflictError("本拍动作未核对完：" + "；".join(blocked))
 
@@ -307,6 +314,144 @@ def retry_rebuild(score_id: int):
     if score["status"] != "paused":
         raise ConflictError("只有暂停状态才能尝试重新排谱")
     return rebuild(score_id)
+
+
+# ---------------- offline batch replay --------------------------------------
+# The rehearsal page keeps working while a reply is in flight (or while the
+# network is gone): clicks are queued with the beat/part version that was on
+# screen, then replayed in click order in a single write request. Each action
+# carries a client-generated id so that a lost reply can be re-sent safely,
+# even after the service restarts.
+
+_BATCH_TYPES = ("strike", "stop", "advance")
+
+
+def _as_int(value, label: str) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise DomainError(f"{label}必须是整数")
+
+
+def _require_batch_beat(score, action_beat: int) -> None:
+    # "original beat" must match the official beat at apply time; if another
+    # page already moved on, the backlog stops here instead of being squeezed
+    # into a different beat.
+    if action_beat != score["current_beat"]:
+        raise ConflictError(
+            f"与正式拍号不符：该动作记在第 {action_beat} 拍，"
+            f"当前正式拍为第 {score['current_beat']} 拍"
+        )
+
+
+def _apply_batch_action(score_id: int, action: dict) -> dict:
+    typ = action.get("type")
+    if typ not in _BATCH_TYPES:
+        raise DomainError("未知的补交动作类型")
+    beat = _as_int(action.get("beat"), "拍号")
+
+    score = _require_score(score_id)
+    if score["status"] != "active":
+        if score["status"] == "paused":
+            raise ConflictError("排练已暂停，积压动作从此笔起停止入账")
+        raise ConflictError(f"当前状态 {score['status']} 不能补交动作")
+    _require_batch_beat(score, beat)
+
+    if typ == "strike":
+        note_id = _as_int(action.get("note_id"), "音符")
+        version = _as_int(action.get("version"), "分谱版本号")
+        result = confirm_strike(score_id, note_id, version,
+                                beat_override=beat)
+    elif typ == "stop":
+        note_id = _as_int(action.get("note_id"), "音符")
+        # struck notes are never reassigned, so a stop from an older part is
+        # still valid; early vs due is decided by the action's own beat.
+        result = confirm_stop(score_id, note_id, beat_override=beat)
+    else:  # advance
+        if action.get("version") is not None:
+            ver = _as_int(action.get("version"), "分谱版本号")
+            if ver != score["current_version"]:
+                raise ConflictError("与正式分谱版本不符：分谱已更新")
+        result = advance_beat(score_id)
+    return {"type": typ, "result": result}
+
+
+def submit_batch(score_id: int, batch_id: str, actions):
+    """Apply an ordered backlog of offline actions in one request.
+
+    * the whole batch is idempotent by ``batch_id``: a re-send (e.g. after a
+      lost reply or a service restart) returns the stored result verbatim and
+      never applies anything twice;
+    * each action is additionally idempotent by ``action_id`` so a backlog
+      re-packed under a new batch id is still recognised;
+    * actions are applied in click order at their original beats; the first
+      action that no longer matches the official beat/part, or arrives while
+      the rehearsal is paused, stops the replay from that action onwards while
+      everything already applied stays committed.
+    """
+    _require_score(score_id)
+    if not isinstance(batch_id, str) or not batch_id.strip():
+        raise DomainError("缺少批次号 batch_id")
+    batch_id = batch_id.strip()
+    if not isinstance(actions, list) or not actions:
+        raise DomainError("补交批次不能为空")
+    for a in actions:
+        if not isinstance(a, dict):
+            raise DomainError("补交动作格式必须为对象")
+        if not isinstance(a.get("action_id"), str) or not a["action_id"]:
+            raise DomainError("每个补交动作都要带 action_id")
+
+    with transaction(immediate=True):
+        stored = repo.get_batch(score_id, batch_id)
+        if stored is not None:
+            out = json.loads(stored["results"])
+            out["replayed"] = True
+            return out
+
+        applied = []
+        stopped = None
+        for idx, action in enumerate(actions):
+            action_id = action["action_id"]
+            prev = repo.get_processed_action(action_id)
+            if prev is not None:
+                detail = json.loads(prev["detail"])
+                if prev["score_id"] != score_id or detail.get("type") != \
+                        action.get("type"):
+                    stopped = {"index": idx, "action_id": action_id,
+                               "error": "动作编号已被另一笔动作使用"}
+                    break
+                # already booked earlier: return its original outcome
+                applied.append({"action_id": action_id, "ok": True,
+                                "deduped": True, **detail})
+                continue
+            try:
+                with transaction():
+                    detail = _apply_batch_action(score_id, action)
+                    repo.add_processed_action(
+                        action_id, score_id, action["type"],
+                        json.dumps(detail, ensure_ascii=False))
+            except DomainError as err:
+                stopped = {"index": idx, "action_id": action_id,
+                           "error": str(err)}
+                break
+            applied.append({"action_id": action_id, "ok": True, **detail})
+
+        unprocessed = actions[stopped["index"]:] if stopped else []
+        final = repo.get_score(score_id)
+        out = {
+            "ok": True,
+            "batch_id": batch_id,
+            "replayed": False,
+            "applied": applied,
+            "stopped": stopped,
+            "unprocessed": unprocessed,
+            "beat": final["current_beat"],
+            "version": final["current_version"],
+            "status": final["status"],
+        }
+        repo.add_batch(score_id, batch_id, json.dumps(actions),
+                       json.dumps(out, ensure_ascii=False))
+    return out
 
 
 # ---------------- view models ------------------------------------------------

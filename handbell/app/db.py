@@ -81,6 +81,29 @@ CREATE TABLE IF NOT EXISTS exit_event (
     created_at TEXT NOT NULL
 );
 
+-- One row per submitted offline batch. The response is persisted so that a
+-- resend after a lost reply (even across a service restart) is recognised and
+-- never applied twice.
+CREATE TABLE IF NOT EXISTS batch_submission (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    score_id INTEGER NOT NULL REFERENCES score(id) ON DELETE CASCADE,
+    batch_id TEXT NOT NULL,
+    actions TEXT NOT NULL,
+    results TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    UNIQUE (score_id, batch_id)
+);
+
+-- Idempotency by client action id, so a batch re-sent under a *different*
+-- batch id still cannot write a duplicate confirmation or walk an extra beat.
+CREATE TABLE IF NOT EXISTS processed_action (
+    action_id TEXT PRIMARY KEY,
+    score_id INTEGER NOT NULL REFERENCES score(id) ON DELETE CASCADE,
+    action TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_note_score ON note(score_id);
 CREATE INDEX IF NOT EXISTS idx_member_score ON member(score_id);
 CREATE INDEX IF NOT EXISTS idx_log_score ON confirm_log(score_id);
@@ -110,13 +133,17 @@ def close_db(exc=None) -> None:
 
 
 @contextmanager
-def transaction():
+def transaction(immediate: bool = False):
     """Atomic multi-statement block, nestable via SAVEPOINT.
 
     The connection runs in autocommit mode, so each statement otherwise
     commits on its own. The outermost block issues BEGIN/COMMIT (ROLLBACK on
     error); nested blocks use a savepoint so that, e.g., an exit and its
     immediate re-arrangement commit as one unit.
+
+    ``immediate`` takes the write lock up front; a batch submission uses it so
+    that two simultaneous retries of the same batch cannot both read "not
+    applied yet" and then double-apply.
     """
     db = get_db()
     if getattr(g, "_hb_in_tx", False):
@@ -130,7 +157,7 @@ def transaction():
         db.execute("RELEASE SAVEPOINT sp")
         return
 
-    db.execute("BEGIN")
+    db.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
     g._hb_in_tx = True
     try:
         yield db

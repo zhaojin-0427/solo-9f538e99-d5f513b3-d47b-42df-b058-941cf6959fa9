@@ -205,6 +205,15 @@ def register_api_routes(app):
     def advance(sid):
         return jsonify(service.advance_beat(sid))
 
+    @app.post(f"{api}/scores/<int:sid>/batch")
+    def submit_batch(sid):
+        if repo.get_score(sid) is None:
+            abort(404)
+        data = request.get_json(silent=True) or {}
+        out = service.submit_batch(sid, data.get("batch_id"),
+                                   data.get("actions"))
+        return jsonify(out)
+
     @app.post(f"{api}/scores/<int:sid>/members/<int:mid>/exit")
     def exit_member(sid, mid):
         return jsonify(service.register_exit(sid, mid))

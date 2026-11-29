@@ -206,3 +206,35 @@ def list_exit_events(score_id: int):
         "SELECT * FROM exit_event WHERE score_id = ? ORDER BY id",
         (score_id,),
     ).fetchall()
+
+
+# ---------------- offline batch submissions --------------------------------
+def get_batch(score_id: int, batch_id: str):
+    return get_db().execute(
+        "SELECT * FROM batch_submission WHERE score_id = ? AND batch_id = ?",
+        (score_id, batch_id),
+    ).fetchone()
+
+
+def add_batch(score_id: int, batch_id: str, actions: str,
+              results: str) -> None:
+    get_db().execute(
+        "INSERT INTO batch_submission (score_id, batch_id, actions, results, "
+        "created_at) VALUES (?, ?, ?, ?, ?)",
+        (score_id, batch_id, actions, results, utcnow()),
+    )
+
+
+def get_processed_action(action_id: str):
+    return get_db().execute(
+        "SELECT * FROM processed_action WHERE action_id = ?", (action_id,)
+    ).fetchone()
+
+
+def add_processed_action(action_id: str, score_id: int, action: str,
+                         detail: str) -> None:
+    get_db().execute(
+        "INSERT INTO processed_action (action_id, score_id, action, detail, "
+        "created_at) VALUES (?, ?, ?, ?, ?)",
+        (action_id, score_id, action, detail, utcnow()),
+    )
