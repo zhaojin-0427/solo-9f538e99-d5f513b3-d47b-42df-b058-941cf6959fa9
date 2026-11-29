@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+{% block title %}曲谱列表 · 手钟排练台{% endblock %}
+{% block body %}
+<div class="card">
+  <h1>曲谱列表</h1>
+  <div class="row" style="margin-bottom: 14px;">
+    <input id="newTitle" placeholder="新曲谱标题" style="width: 260px;">
+    <button onclick="createScore()">新建曲谱</button>
+    <button class="secondary" onclick="createDemo()">一键载入示例曲（含退场/暂停场景）</button>
+  </div>
+  <table>
+    <thead><tr><th>ID</th><th>标题</th><th>状态</th><th>版本</th><th>当前拍</th><th>操作</th></tr></thead>
+    <tbody>
+    {% for s in scores %}
+      <tr>
+        <td>{{ s.id }}</td>
+        <td>{{ s.title }}</td>
+        <td><span class="badge {{ s.status }}">
+          {{ {"draft":"草稿","active":"排练中","paused":"暂停","complete":"已完成"}[s.status] }}
+        </span></td>
+        <td>v{{ s.current_version }}</td>
+        <td>{{ s.current_beat }}</td>
+        <td class="row">
+          <a href="/scores/{{ s.id }}"><button class="secondary">打开</button></a>
+          <button class="danger" onclick="del({{ s.id }})">删除</button>
+        </td>
+      </tr>
+    {% else %}
+      <tr><td colspan="6" class="muted">还没有曲谱，先新建一份或载入示例曲。</td></tr>
+    {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+async function createScore() {
+  const title = document.getElementById("newTitle").value.trim();
+  if (!title) return toast("请输入标题", "err");
+  const r = await api("/api/scores", {method: "POST",
+    body: JSON.stringify({title})});
+  location.href = `/scores/${r.id}`;
+}
+async function createDemo() {
+  const r = await api("/api/scores/demo", {method: "POST"});
+  location.href = `/scores/${r.id}`;
+}
+async function del(id) {
+  if (!confirm("确认删除该曲谱及其全部进度？")) return;
+  await api(`/api/scores/${id}`, {method: "DELETE"});
+  location.reload();
+}
+</script>
+{% endblock %}

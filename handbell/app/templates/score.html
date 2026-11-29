@@ -1,0 +1,347 @@
+{% extends "base.html" %}
+{% block title %}排练页 · 手钟排练台{% endblock %}
+{% block body %}
+<div id="app"><p class="muted">加载中…</p></div>
+{% endblock %}
+{% block scripts %}
+<script>
+const SID = {{ score_id }};
+let VIEW = null;
+
+async function refresh() {
+  VIEW = await api(`/api/scores/${SID}`);
+  render();
+}
+
+function esc(s) {
+  return String(s ?? "").replace(/[&<>"']/g, c =>
+    ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+}
+
+function render() {
+  const v = VIEW, sc = v.score;
+  const el = document.getElementById("app");
+  el.innerHTML = `
+    <div class="card">
+      <div class="row" style="justify-content: space-between;">
+        <div>
+          <h1 style="margin-bottom:4px;">${esc(sc.title)}</h1>
+          <div class="row">
+            <span class="badge ${sc.status}">${STATUS_CN[sc.status]}</span>
+            <span class="pill">分谱版本 v${v.version}</span>
+            <span class="pill">音符 ${v.notes.length}/32 · 队员 ${v.members.length}/6</span>
+          </div>
+        </div>
+        <div class="row">
+          <div style="text-align:center;">
+            <div class="muted">当前拍</div>
+            <div class="beatbox">${v.beat}</div>
+          </div>
+          <button class="secondary" onclick="refresh()">刷新</button>
+        </div>
+      </div>
+      ${sc.status === "paused" ? `
+        <div class="banner warn" style="margin-top:12px;">
+          ⏸ 已暂停敲新音：当前在场人手无法承担全部未敲音符。领队可继续走暂停拍、
+          给已响的钟提前止音；释放出手后点“重新排谱”。退场者只需给已响的钟止音。
+          <div style="margin-top:6px;"><button onclick="retry()">重新排谱</button></div>
+        </div>` : ""}
+      ${sc.status === "complete" ? `
+        <div class="banner ok" style="margin-top:12px;">✅ 全部音符均已敲响并止音，排练完成。</div>` : ""}
+    </div>
+
+    ${sc.status === "draft" ? draftHtml(v) : rehearsalHtml(v)}
+  `;
+}
+
+/* ----------------------------- draft mode -------------------------------- */
+function draftHtml(v) {
+  return `
+  <div class="grid2">
+    <div class="card">
+      <h2>队员（最多 6 名，每人登记能奏的钟号）</h2>
+      <table>
+        <thead><tr><th>#</th><th>姓名</th><th>能奏的钟</th><th></th></tr></thead>
+        <tbody>
+        ${v.members.map(m => `
+          <tr>
+            <td>${m.position}</td><td>${esc(m.name)}</td>
+            <td>${m.bells.map(b => `<span class="pill">${b}</span>`).join("")}</td>
+            <td><button class="danger" onclick="delMember(${m.id})">删除</button></td>
+          </tr>`).join("") ||
+          `<tr><td colspan="4" class="muted">尚无队员</td></tr>`}
+        </tbody>
+      </table>
+      <div class="row" style="margin-top:10px;">
+        <input id="mName" placeholder="姓名" style="width:110px;">
+        <input id="mBells" placeholder="能奏钟号，逗号分隔，如 1,2,3" style="width:230px;">
+        <button onclick="addMember()">添加队员</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>音符（最多 32 个：钟号 / 敲响拍 / 止音拍）</h2>
+      <table>
+        <thead><tr><th>#</th><th>钟号</th><th>敲响拍</th><th>止音拍</th><th></th></tr></thead>
+        <tbody>
+        ${v.notes.map(n => `
+          <tr><td>${n.ord}</td><td>${n.bell}</td>
+            <td>${n.strike_beat}</td><td>${n.stop_beat}</td>
+            <td><button class="danger" onclick="delNote(${n.id})">删除</button></td>
+          </tr>`).join("") ||
+          `<tr><td colspan="5" class="muted">尚无音符</td></tr>`}
+        </tbody>
+      </table>
+      <div class="row" style="margin-top:10px;">
+        <input id="nBell" type="number" min="1" max="32" placeholder="钟号">
+        <input id="nStrike" type="number" min="1" placeholder="敲响拍">
+        <input id="nStop" type="number" min="1" placeholder="止音拍">
+        <button onclick="addNote()">添加音符</button>
+      </div>
+      <p class="muted" style="margin-top:8px;">
+        约束：一只钟同一时间只能由一只手使用；换钟前手须空出一整拍；
+        响钟由原手止音；未敲音符在重排时保留原拍号。
+      </p>
+      <div style="margin-top:10px;">
+        <button class="success" onclick="issue()">发谱（求解左右手分谱）</button>
+      </div>
+    </div>
+  </div>`;
+}
+
+async function addMember() {
+  const name = document.getElementById("mName").value.trim();
+  const bellList = document.getElementById("mBells").value
+    .split(/[,\s]+/).filter(Boolean).map(Number);
+  try {
+    await api(`/api/scores/${SID}/members`, {method: "POST",
+      body: JSON.stringify({name, bells: bellList})});
+    await refresh();
+  } catch (e) { toast(e.message, "err"); }
+}
+async function delMember(id) {
+  await api(`/api/members/${id}`, {method: "DELETE"});
+  refresh();
+}
+async function addNote() {
+  const bell = document.getElementById("nBell").value;
+  const strike_beat = document.getElementById("nStrike").value;
+  const stop_beat = document.getElementById("nStop").value;
+  try {
+    await api(`/api/scores/${SID}/notes`, {method: "POST",
+      body: JSON.stringify({bell: +bell, strike_beat: +strike_beat,
+        stop_beat: +stop_beat})});
+    await refresh();
+  } catch (e) { toast(e.message, "err"); }
+}
+async function delNote(id) {
+  await api(`/api/notes/${id}`, {method: "DELETE"});
+  refresh();
+}
+async function issue() {
+  try {
+    const r = await api(`/api/scores/${SID}/issue`, {method: "POST"});
+    if (!r.feasible) return toast("无法发谱：" + r.reason, "err");
+    toast(`发谱成功（v${r.version}）`);
+    refresh();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+/* --------------------------- rehearsal mode ------------------------------ */
+function rehearsalHtml(v) {
+  return `
+  <div class="grid2">
+    <div>
+      <div class="card">
+        <h2>第 ${v.beat} 拍待核对动作</h2>
+        ${v.score.status === "paused" ?
+          `<p class="muted">暂停中：不敲新音；下列响钟可登记提前止音。</p>` : ""}
+        <h3>敲钟（${v.due_strikes.length}）</h3>
+        ${v.due_strikes.map(n => actionCard(n, "strike")).join("") ||
+          '<p class="muted">本拍无待敲音符。</p>'}
+        <h3 style="margin-top:12px;">止音（${v.due_stops.length}）</h3>
+        ${v.due_stops.map(n => actionCard(n, "stop")).join("") ||
+          '<p class="muted">本拍无到期止音。</p>'}
+        <h3 style="margin-top:12px;">仍在响（可提前止音，${v.ringing.length}）</h3>
+        ${v.ringing.map(n => actionCard(n, "early")).join("") ||
+          '<p class="muted">无响钟。</p>'}
+        <div class="row" style="margin-top:14px;">
+          <button class="success" onclick="advance()">本拍结束，进入下一拍</button>
+          <span class="muted">未核对完的敲/止动作会阻止进拍</span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>队员退场（一拍结束时报）</h2>
+        ${v.members.map(m => `
+          <div class="action-card">
+            <div>
+              <strong>${esc(m.name)}</strong>
+              ${m.exited
+                ? `<span class="badge exited">已退场（第 ${m.exit_beat} 拍）</span>`
+                : ""}
+              <div class="muted">可奏：${m.bells.join(", ")}</div>
+            </div>
+            ${m.exited ? "" :
+              `<button class="danger" onclick="exitMember(${m.id})">报退场并重排</button>`}
+          </div>`).join("")}
+        <p class="muted">退场后不接新音符，只负责给已响的钟止音；系统立即重排，
+          无解则自动暂停。</p>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <h2>左右手分谱（当前 v${v.version}）</h2>
+        ${partsHtml(v)}
+      </div>
+      <div class="card">
+        <h2>即将到来（不逐拍展开长休止）</h2>
+        ${v.upcoming.slice(0, 10).map(n => `
+          <div class="action-card">
+            <div>音符 #${n.ord} · 钟 ${n.bell} ·
+              <strong>第 ${n.strike_beat} 拍敲</strong> / 第 ${n.stop_beat} 拍止</div>
+            <span class="pill">${esc(n.member_name)} · ${HAND_CN[n.hand]}</span>
+          </div>`).join("") || '<p class="muted">没有更多待敲音符。</p>'}
+      </div>
+      <div class="card">
+        <h2>核对记录（已核对动作原样保留）</h2>
+        ${v.logs.slice().reverse().map(l => `
+          <div class="logline">第 ${l.beat} 拍 ·
+            ${l.action === "strike" ? "敲钟" :
+              l.action === "stop" ? "止音" : "提前止音"} ·
+            音符#${noteOrd(v, l.note_id)} 钟${noteBell(v, l.note_id)} ·
+            队员#${l.member_id} ${l.hand === "L" ? "左" : "右"}手 ·
+            依据 v${l.version}</div>`).join("") ||
+          '<p class="muted">尚无核对记录。</p>'}
+      </div>
+    </div>
+  </div>`;
+}
+
+function noteOrd(v, id) { const n = v.notes.find(x => x.id === id); return n ? n.ord : "?"; }
+function noteBell(v, id) { const n = v.notes.find(x => x.id === id); return n ? n.bell : "?"; }
+
+function actionCard(n, kind) {
+  const stale = n.assignment_version !== VIEW.version;
+  return `
+  <div class="action-card ${kind === "strike" ? "strike" : "stop"}">
+    <div>
+      音符 #${n.ord} · 钟 <strong>${n.bell}</strong>
+      · ${esc(n.member_name)}${n.exited ? "（已退场）" : ""}
+      <span class="badge ${n.hand}">${HAND_CN[n.hand]}</span>
+      ${n.changed ? '<span class="badge changed">重排改派</span>' : ""}
+      <div class="muted">
+        第 ${n.strike_beat} 拍敲 / 第 ${n.stop_beat} 拍止 ·
+        状态：${STATE_CN[n.state]}
+        ${n.state === "struck" && n.struck_beat ?
+          `（实敲第 ${n.struck_beat} 拍${n.stopped_beat ?
+            `，止于第 ${n.stopped_beat} 拍` : ""}）` : ""}
+        ${kind === "strike" && n.strike_beat < VIEW.beat ?
+          '<span class="badge changed">已过拍</span>' : ""}
+      </div>
+    </div>
+    <div>
+      ${kind === "strike"
+        ? `<button ${stale ? "disabled" : ""}
+             onclick="doStrike(${n.id}, ${n.assignment_version})"
+             title="${stale ? "旧谱确认已拒收，请刷新" : ""}">
+             核对敲钟 ✅</button>`
+        : `<button class="secondary" onclick="doStop(${n.id})">
+             ${kind === "early" ? "提前止音" : "核对止音 ✅"}</button>`}
+    </div>
+  </div>`;
+}
+
+function partsHtml(v) {
+  return v.parts.map(p => `
+    <div class="part-member">
+      <div class="part-head">
+        <strong>${esc(p.name)}</strong>
+        <span class="muted">可奏钟：${p.bells.join(", ")}</span>
+        ${p.exited ? `<span class="badge exited">已退场 · 只止已响之钟</span>` : ""}
+      </div>
+      <div class="part-hands">
+        ${["L", "R"].map(h => `
+          <div class="part-hand">
+            <h3>${HAND_CN[h]}</h3>
+            ${handLine(p[h === "L" ? "left" : "right"], v)}
+          </div>`).join("")}
+      </div>
+    </div>`).join("");
+}
+
+function handLine(notes, v) {
+  if (!notes.length) return '<span class="muted">—</span>';
+  let html = "", prevStop = null;
+  for (const n of notes) {
+    // long rests are summarised, never expanded beat by beat
+    if (prevStop !== null && n.strike_beat > prevStop + 1) {
+      html += `<span class="gap-label">⋯休 ${n.strike_beat - prevStop - 1} 拍⋯</span>`;
+    }
+    html += `<span class="note-chip" title="音符#${n.ord}，状态：${STATE_CN[n.state]}">
+      钟${n.bell} ${n.strike_beat}→${n.stop_beat}
+      ${n.changed ? '<span class="badge changed">改</span>' : ""}
+      <span class="pill ${n.state}">${STATE_CN[n.state]}</span>
+    </span>`;
+    prevStop = n.stop_beat;
+  }
+  return html;
+}
+
+async function doStrike(id, version) {
+  try {
+    await api(`/api/notes/${id}/strike`, {method: "POST",
+      body: JSON.stringify({version})});
+    await refresh();
+  } catch (e) {
+    toast(e.message, e.status === 409 ? "warn" : "err");
+    if (e.status === 409) refresh();
+  }
+}
+async function doStop(id) {
+  try {
+    const r = await api(`/api/notes/${id}/stop`, {method: "POST",
+      body: JSON.stringify({})});
+    toast(r.action === "early_stop" ? "已登记提前止音" : "止音已核对");
+    await refresh();
+  } catch (e) { toast(e.message, "err"); }
+}
+async function advance() {
+  try {
+    const r = await api(`/api/scores/${SID}/advance`, {method: "POST"});
+    toast(`进入第 ${r.beat} 拍${r.status === "complete" ? "，排练完成 🎉" : ""}`);
+    await refresh();
+  } catch (e) { toast(e.message, "warn"); }
+}
+async function exitMember(id) {
+  if (!confirm("确认该队员在本拍结束后退场？系统将立即重排分谱。")) return;
+  try {
+    const r = await api(`/api/scores/${SID}/members/${id}/exit`,
+      {method: "POST"});
+    if (r.feasible) {
+      toast(`${r.member} 已退场；新谱 v${r.version} 已发，${r.changes} 个音符改派`);
+    } else {
+      toast(`${r.member} 已退场；无解，已暂停敲新音：${r.reason || ""}`, "warn");
+    }
+    await refresh();
+  } catch (e) { toast(e.message, "err"); }
+}
+async function retry() {
+  try {
+    const r = await api(`/api/scores/${SID}/rebuild`, {method: "POST"});
+    if (r.feasible) {
+      toast(`重排成功，新谱 v${r.version}，${r.changes} 个音符改派`);
+    } else {
+      toast("仍无解：" + (r.reason || ""), "warn");
+    }
+    refresh();
+  } catch (e) { toast(e.message, "err"); }
+}
+
+refresh().catch(e => {
+  document.getElementById("app").innerHTML =
+    `<div class="banner err">加载失败：${esc(e.message)}</div>`;
+});
+</script>
+{% endblock %}

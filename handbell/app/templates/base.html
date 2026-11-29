@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}手钟排练台{% endblock %}</title>
+  <style>
+    :root {
+      --bg: #f5f6f8; --card: #fff; --line: #d9dde3; --ink: #1f2933;
+      --muted: #6b7280; --blue: #2563eb; --blue-bg: #eff6ff;
+      --red: #b91c1c; --red-bg: #fef2f2; --green: #15803d;
+      --green-bg: #f0fdf4; --amber: #b45309; --amber-bg: #fffbeb;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: "PingFang SC", "Microsoft YaHei",
+      "Noto Sans CJK SC", sans-serif; background: var(--bg); color: var(--ink); }
+    header { background: #111827; color: #fff; padding: 14px 24px;
+      display: flex; align-items: center; gap: 16px; }
+    header a { color: #cbd5e1; text-decoration: none; }
+    header a:hover { color: #fff; }
+    main { max-width: 1180px; margin: 24px auto; padding: 0 16px; }
+    .card { background: var(--card); border: 1px solid var(--line);
+      border-radius: 10px; padding: 18px 20px; margin-bottom: 18px; }
+    h1 { font-size: 20px; margin: 0 0 14px; }
+    h2 { font-size: 16px; margin: 0 0 12px; }
+    h3 { font-size: 14px; margin: 0 0 8px; color: var(--muted); }
+    table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    th, td { border: 1px solid var(--line); padding: 6px 8px; text-align: left; }
+    th { background: #f3f4f6; font-weight: 600; }
+    input, select { padding: 6px 8px; border: 1px solid var(--line);
+      border-radius: 6px; font-size: 13px; }
+    input[type=number] { width: 80px; }
+    button { padding: 7px 14px; border: 0; border-radius: 6px;
+      background: var(--blue); color: #fff; font-size: 13px; cursor: pointer; }
+    button.secondary { background: #e5e7eb; color: #111827; }
+    button.danger { background: var(--red); }
+    button.success { background: var(--green); }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px;
+      font-size: 12px; font-weight: 600; }
+    .badge.draft { background: #f3f4f6; color: #374151; }
+    .badge.active { background: var(--green-bg); color: var(--green); }
+    .badge.paused { background: var(--amber-bg); color: var(--amber); }
+    .badge.complete { background: var(--blue-bg); color: var(--blue); }
+    .badge.L { background: #ede9fe; color: #6d28d9; }
+    .badge.R { background: #fce7f3; color: #be185d; }
+    .badge.exited { background: var(--red-bg); color: var(--red); }
+    .badge.changed { background: var(--amber-bg); color: var(--amber); }
+    .pill { font-size: 12px; padding: 2px 8px; border-radius: 999px;
+      background: #f3f4f6; color: #374151; white-space: nowrap; }
+    .pill.pending { background: #f3f4f6; }
+    .pill.struck { background: var(--amber-bg); color: var(--amber); }
+    .pill.stopped, .pill.early_stopped {
+      background: var(--green-bg); color: var(--green); }
+    #toast { position: fixed; right: 20px; bottom: 20px; max-width: 420px;
+      z-index: 50; display: flex; flex-direction: column; gap: 8px; }
+    .toast-item { padding: 10px 14px; border-radius: 8px; font-size: 13px;
+      box-shadow: 0 4px 14px rgba(0,0,0,.15); }
+    .toast-item.ok { background: var(--green-bg); color: var(--green);
+      border: 1px solid #bbf7d0; }
+    .toast-item.err { background: var(--red-bg); color: var(--red);
+      border: 1px solid #fecaca; }
+    .toast-item.warn { background: var(--amber-bg); color: var(--amber);
+      border: 1px solid #fde68a; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .beatbox { font-size: 28px; font-weight: 700; }
+    .action-card { border: 1px solid var(--line); border-radius: 8px;
+      padding: 10px 12px; margin-bottom: 8px; display: flex;
+      justify-content: space-between; align-items: center; gap: 10px; }
+    .action-card.strike { border-left: 4px solid var(--blue); }
+    .action-card.stop { border-left: 4px solid var(--amber); }
+    .part-member { border: 1px solid var(--line); border-radius: 8px;
+      margin-bottom: 10px; overflow: hidden; }
+    .part-head { background: #f9fafb; padding: 8px 12px; display: flex;
+      justify-content: space-between; align-items: center; }
+    .part-hands { display: grid; grid-template-columns: 1fr 1fr; }
+    .part-hand { padding: 8px 12px; min-height: 60px; }
+    .part-hand + .part-hand { border-left: 1px solid var(--line); }
+    .note-chip { display: inline-block; border: 1px solid var(--line);
+      border-radius: 6px; padding: 3px 7px; margin: 2px 3px 2px 0;
+      font-size: 12px; background: #fff; }
+    .gap-label { font-size: 11px; color: var(--muted); margin: 0 2px; }
+    .logline { font-size: 12px; color: #374151; padding: 3px 0;
+      border-bottom: 1px dashed #e5e7eb; }
+    .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px;
+      font-size: 13px; }
+    .banner.warn { background: var(--amber-bg); color: var(--amber);
+      border: 1px solid #fde68a; }
+    .banner.err { background: var(--red-bg); color: var(--red);
+      border: 1px solid #fecaca; }
+    .banner.ok { background: var(--green-bg); color: var(--green);
+      border: 1px solid #bbf7d0; }
+    @media (max-width: 900px) { .grid2, .part-hands { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<header>
+  <strong>🔔 手钟排练台</strong>
+  <a href="{{ url_for('index') }}">曲谱列表</a>
+</header>
+<main>{% block body %}{% endblock %}</main>
+<div id="toast"></div>
+<script>
+function toast(msg, kind = "ok") {
+  const box = document.getElementById("toast");
+  const el = document.createElement("div");
+  el.className = `toast-item ${kind}`;
+  el.textContent = msg;
+  box.appendChild(el);
+  setTimeout(() => el.remove(), 5000);
+}
+async function api(url, opts = {}) {
+  const res = await fetch(url, {
+    headers: {"Content-Type": "application/json"},
+    ...opts,
+  });
+  let data = {};
+  try { data = await res.json(); } catch (e) { /* no body */ }
+  if (!res.ok || data.ok === false) {
+    const err = new Error(data.error || `请求失败 (${res.status})`);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+const HAND_CN = {L: "左手", R: "右手"};
+const STATE_CN = {pending: "待敲", struck: "响钟中", stopped: "已止音",
+  early_stopped: "已提前止音"};
+const STATUS_CN = {draft: "草稿", active: "排练中", paused: "暂停",
+  complete: "已完成"};
+</script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

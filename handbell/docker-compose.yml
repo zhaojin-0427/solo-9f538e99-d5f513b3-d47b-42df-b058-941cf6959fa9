@@ -1,0 +1,21 @@
+services:
+  handbell:
+    build: .
+    image: handbell-rehearsal:latest
+    container_name: handbell-rehearsal
+    ports:
+      - "5000:5000"
+    volumes:
+      - handbell-data:/data
+    environment:
+      HANDBELL_DB: /data/handbell.sqlite3
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c",
+        "import urllib.request;urllib.request.urlopen('http://localhost:5000/')"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  handbell-data:
